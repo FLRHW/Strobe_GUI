@@ -62,6 +62,9 @@ class MainWindow(QMainWindow):
         self.follow_latest=QCheckBox('Follow latest capture');self.follow_latest.setChecked(True)
         self.follow_latest.toggled.connect(lambda _:self.refresh_edges())
         capture_controls.addWidget(self.follow_latest)
+        self.follow_edge=QComboBox();self.follow_edge.addItems(['Rising edge','Falling edge','Either edge'])
+        self.follow_edge.currentIndexChanged.connect(self.change_follow_edge)
+        capture_controls.addWidget(self.follow_edge)
         self.edge_select=QComboBox();self.edge_select.currentIndexChanged.connect(self.select_edge)
         capture_controls.addWidget(self.edge_select,1)
         mode_controls=QHBoxLayout();l.addLayout(mode_controls)
@@ -71,7 +74,7 @@ class MainWindow(QMainWindow):
         self.cal_button.clicked.connect(self.load_calibration);mode_controls.addWidget(self.cal_button)
         self.rawfig=Figure(figsize=(8,5),layout='tight');self.rawaxes=self.rawfig.subplots(3,1,sharex=True)
         self.rawcanvas=FigureCanvasQTAgg(self.rawfig);l.addWidget(self.rawcanvas,1)
-        l.addWidget(QLabel('128 samples per complete edge, 2 µs/scan, nominal edge anchor at 0. Raw ADC counts; not oscilloscope bandwidth.'))
+        l.addWidget(QLabel('128 samples per complete edge, 2 µs/scan, nominal selected edge at 0. ADC bandwidth and timing resolution differ from the oscilloscope.'))
         self.raw_note=QLabel();self.raw_note.setWordWrap(True);l.addWidget(self.raw_note)
         page,l=self.page('Diagnostics')
         self.diag=QPlainTextEdit();self.diag.setReadOnly(True);l.addWidget(self.diag)
@@ -199,16 +202,25 @@ class MainWindow(QMainWindow):
         # A manual historical choice pauses live following.
         self.follow_latest.blockSignals(True);self.follow_latest.setChecked(False);self.follow_latest.blockSignals(False)
         self.draw_edge()
+    def change_follow_edge(self,*_):
+        self.follow_latest.blockSignals(True);self.follow_latest.setChecked(True);self.follow_latest.blockSignals(False)
+        self.refresh_edges()
     def refresh_edges(self):
         current=self.edge_select.currentText()
         self.edge_select.blockSignals(True);self.edge_select.clear()
         for key,_ in self.edges:
             self.edge_select.addItem(f'Peer {key[0]:08X} • pulse {key[1]} • capture {key[2]} • '+('rising' if key[3] else 'falling'))
         index=self.edge_select.findText(current)
-        self.edge_select.setCurrentIndex(len(self.edges)-1 if self.follow_latest.isChecked() or index<0 else index)
+        if self.follow_latest.isChecked():
+            mode=self.follow_edge.currentIndex()
+            index=next((i for i in range(len(self.edges)-1,-1,-1)
+                        if mode==2 or bool(self.edges[i][0][3])==(mode==0)),-1)
+        self.edge_select.setCurrentIndex(index)
         self.edge_select.blockSignals(False)
         if self.tabs.currentIndex()==2 and (current!=self.edge_select.currentText() or (self.raw_mode.currentIndex()==1 and self.selected_calibration()!=self.last_plot_cal)):self.draw_edge()
-        if self.raw_mode.currentIndex()==0:self.update_raw_note()
+        if index<0 and self.follow_latest.isChecked():
+            self.raw_note.setText('Waiting for a complete '+self.follow_edge.currentText().lower()+' capture.')
+        elif self.raw_mode.currentIndex()==0:self.update_raw_note()
     def update_raw_note(self):
         count=len(self.edges)
         if self.serial:
@@ -244,6 +256,8 @@ class MainWindow(QMainWindow):
         self.rawaxes[-1].set_xlabel('Time from edge anchor (µs)')
         if self.serial and not requested:self.update_raw_note()
         else:self.raw_note.setText(f'{len(self.edges)} complete edge windows available; incomplete windows are not plotted.'+note)
+        if idx<0 and self.follow_latest.isChecked():
+            self.raw_note.setText('Waiting for a complete '+self.follow_edge.currentText().lower()+' capture.')
         self.rawcanvas.draw_idle()
     def draw_history(self,*_):
         self.ax.clear();name=self.metric.currentText()

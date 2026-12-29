@@ -40,6 +40,8 @@ jobs:
           assert window.edge_select.currentIndex()==0
           window.edges.append(((7,1,2,False),samples))
           window.refresh_edges()
+          assert window.edge_select.currentIndex()==0
+          window.follow_edge.setCurrentIndex(1)
           assert window.edge_select.currentIndex()==1
           window.edge_select.setCurrentIndex(0)
           assert not window.follow_latest.isChecked()
@@ -47,7 +49,17 @@ jobs:
           window.refresh_edges()
           assert window.edge_select.currentIndex()==0
           window.follow_latest.setChecked(True)
+          assert window.edge_select.currentIndex()==1
+          window.follow_edge.setCurrentIndex(0)
           assert window.edge_select.currentIndex()==2
+          window.follow_edge.setCurrentIndex(2)
+          assert window.edge_select.currentIndex()==2
+          window.edges=[((7,2,3,True),samples)]
+          window.follow_edge.setCurrentIndex(1)
+          assert window.edge_select.currentIndex()==-1
+          assert 'Waiting for a complete falling edge' in window.raw_note.text()
+          window.follow_edge.setCurrentIndex(0)
+          assert window.edge_select.currentIndex()==0
           assert window.rawaxes[0].get_ylabel()=='BUS counts'
           assert len(window.rawaxes[0].lines)==2
           key=window.edges[-1][0]
