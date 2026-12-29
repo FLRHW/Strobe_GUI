@@ -1,3 +1,24 @@
+# Strobe GUI — E42 monitor
+
+E42 mode supports HMI 2.1.27 / Main 2.0.21, capabilities FF, contract 3901. No firmware change is needed.
+
+```sh
+python3 -m strobe_gui --e42 --check
+python3 -m strobe_gui --e42 --port /dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_208C39735931-if00
+```
+
+Use Open report / log for offline E42 JSON reports or GUI JSONL logs. The monitor's only serial commands are stream START and STOP (with the existing parser reset marker); it never arms, changes parameters, disarms, clears faults or acknowledges limits. Do not run the CLI recorder concurrently on the same port. Closing the GUI is NOT an output disable command.
+
+- Measurements: BUS pre/post, peak current, capacitor/lamp energy, NEXT E, rolling power, VCE ON and VCOL OFF, with per-report pulse IDs and validity. Configured and measured timing, capacitance, calibration mask/generation and live BUS on configuration tab.
+- Limits: actual reported measured/predicted energy, power and collector ON thresholds/reactions, active, latched, unknown, invalid and trip flags. Collector OFF is diagnostic only, not an additional configurable limit.
+- Raw capture: complete 128-sample edge windows (2 µs/scan), raw ADC plots; optional approximate calibrated offline plots when the E42 report has matching complete baseline/final calibration and peer. Saturated/out-of-fit points are gaps. Not equivalent to a high-bandwidth scope.
+- Diagnostics: Main/HMI counters, versions, state, blockers, stop reasons and raw numeric diagnostics. JSONL logging records snapshots, received changed measurement summaries, observed limit/state transitions and available capture chunks. It is not a guaranteed every-pulse recording or automated acceptance report. E42 observation CLI remains the authoritative automated recorder.
+- Legacy ASCII GUI remains accessible without --e42; legacy --demo still works.
+
+Run offline regressions with `python3 -m unittest discover -s tests -v`. GitHub Actions executes the same tests and Qt offscreen smoke. Dependencies unchanged (distribution PyQt6 and Matplotlib, no pyserial).
+ 
+## Previous legacy documentation
+
 # Strobe GUI — draft 0.1.0
 
 A Linux desktop **read-only** USB CDC monitor for Strobe HMI v2.1.3 (Stage 4B). No command changes strobe parameters, starts pulses, clears faults or inhibits output. Output status is telemetry only, not an electrical safety indication. Work with independently inhibited, isolated/discharged and verified safe HV during development.

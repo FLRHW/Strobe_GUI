@@ -1,0 +1,212 @@
+"""E42 telemetry dashboard and offline observation report viewer."""
+import glob
+import json
+import time
+from collections import deque
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
+    QComboBox,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
+    QFileDialog,QMessageBox,QPlainTextEdit)
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current
+
+NA='—'
+def table(headers):
+    t=QTableWidget(0,len(headers));t.setHorizontalHeaderLabels(headers)
+    t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    t.verticalHeader().hide()
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return t
+def fill(t,rows):
+    t.setRowCount(len(rows))
+    for i,row in enumerate(rows):
+        for j,val in enumerate(row):
+            t.setItem(i,j,QTableWidgetItem(NA if val is None else str(val)))
+def fmt(v,unit=''):
+    return NA if v is None else f'{v:g} {unit}'.strip()
+
+class MainWindow(QMainWindow):
+    def __init__(self,port):
+        super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E42')
+        self.model=Model();self.serial=None;self.report=None;self.log=None
+        self.history=deque(maxlen=10000);self.edges=[];self.next_render=0;self.next_start=0;self.last_log=0
+        self.origin=time.monotonic();self.last_message=None;self.session_changes=0
+        root=QWidget();self.setCentralWidget(root);layout=QVBoxLayout(root)
+        bar=QHBoxLayout();layout.addLayout(bar)
+        self.port=QComboBox();self.port.setEditable(True)
+        self.port.addItems(sorted(set([port,*glob.glob('/dev/serial/by-id/*'),*glob.glob('/dev/ttyACM*')])));self.port.setCurrentText(port)
+        self.connect_button=QPushButton('Connect');self.connect_button.clicked.connect(self.connect)
+        open_button=QPushButton('Open report / log');open_button.clicked.connect(self.open_report)
+        self.log_button=QPushButton('Start JSONL log');self.log_button.clicked.connect(self.toggle_log)
+        for w in (QLabel('USB port'),self.port,self.connect_button,open_button,self.log_button):bar.addWidget(w)
+        self.state=QLabel('Disconnected');layout.addWidget(self.state)
+        layout.addWidget(QLabel('READ ONLY • reported data, not an independent protection or safety indication'))
+        self.tabs=QTabWidget();layout.addWidget(self.tabs)
+        page,l=self.page('Measurements')
+        self.measure=table(('Measurement','Value','Report pulse ID'));l.addWidget(self.measure)
+        controls=QHBoxLayout();l.addLayout(controls)
+        self.metric=QComboBox();self.metric.addItems([f[1] for f in FIELDS]);self.metric.currentTextChanged.connect(self.draw_history)
+        self.span=QComboBox();self.span.addItems(['10','60','300']);self.span.setCurrentText('60');self.span.currentTextChanged.connect(self.draw_history)
+        for w in (QLabel('Trend'),self.metric,QLabel('Window (s)'),self.span):controls.addWidget(w)
+        self.fig=Figure(figsize=(8,3),layout='tight');self.ax=self.fig.add_subplot(111);self.canvas=FigureCanvasQTAgg(self.fig);l.addWidget(self.canvas)
+        l.addWidget(QLabel('Host arrival time; invalid values are gaps. Pulse IDs can differ between reports.'))
+        page,l=self.page('Limits & configuration')
+        self.config=QLabel();self.config.setWordWrap(True);l.addWidget(self.config)
+        self.limits=table(('Limit','Threshold','Reaction','Reported status'));l.addWidget(self.limits)
+        self.limit_note=QLabel();self.limit_note.setWordWrap(True);l.addWidget(self.limit_note)
+        l.addWidget(QLabel('VCOL OFF is a measured quantity, not a fourth configurable protection threshold.'))
+        page,l=self.page('Raw capture')
+        self.edge_select=QComboBox();self.edge_select.currentIndexChanged.connect(self.draw_edge);l.addWidget(self.edge_select)
+        self.raw_mode=QComboBox();self.raw_mode.addItems(['Raw ADC counts','Calibrated (offline report)']);self.raw_mode.currentTextChanged.connect(self.draw_edge);l.addWidget(self.raw_mode)
+        self.rawfig=Figure(figsize=(8,5),layout='tight');self.rawaxes=self.rawfig.subplots(3,1,sharex=True)
+        self.rawcanvas=FigureCanvasQTAgg(self.rawfig);l.addWidget(self.rawcanvas)
+        l.addWidget(QLabel('128 samples per complete edge, 2 µs/scan, nominal edge anchor at 0. Raw ADC counts; not oscilloscope bandwidth.'))
+        self.raw_note=QLabel();l.addWidget(self.raw_note)
+        page,l=self.page('Diagnostics')
+        self.diag=QPlainTextEdit();self.diag.setReadOnly(True);l.addWidget(self.diag)
+        self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(25)
+        self.render()
+    def page(self,name):
+        w=QWidget();l=QVBoxLayout(w);self.tabs.addTab(w,name);return w,l
+    def stop_log(self):
+        if self.log:
+            self.log.close();self.log=None
+        self.log_button.setText('Start JSONL log')
+    def disconnect(self):
+        self.stop_log()
+        if self.serial:self.serial.close();self.serial=None
+        self.connect_button.setText('Connect')
+    def reset(self):
+        self.disconnect();self.model=Model();self.report=None;self.history.clear();self.edges=[]
+        self.edge_select.clear();self.origin=time.monotonic();self.last_message=None;self.session_changes=0
+        self.last_log=0;self.history_at=-1
+    def connect(self):
+        if self.serial:
+            self.reset();self.render();return
+        self.reset()
+        try:
+            self.serial=Port(self.port.currentText().strip());self.next_start=time.monotonic()+2
+            self.connect_button.setText('Disconnect')
+        except OSError as exc:QMessageBox.warning(self,'USB',str(exc))
+        self.render()
+    def open_report(self):
+        path,_=QFileDialog.getOpenFileName(self,'Open observation report','','JSON / JSONL (*.json *.jsonl)')
+        if not path:return
+        try:
+            r=read_report(path)
+            edges=complete_edges(r['capture_chunks'])
+            history=deque(maxlen=10000)
+            for m in r['measurements']:
+                history.append((m['host_s'],values({m['op']:m['words']})))
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            QMessageBox.warning(self,'Report',str(exc));return
+        self.reset();self.report=r;self.edges=edges;self.history=history
+        self.refresh_edges();self.render()
+    def toggle_log(self):
+        if self.log:self.stop_log();return
+        if not self.serial:
+            QMessageBox.information(self,'Logging','Connect to the E42 USB stream first.');return
+        path,_=QFileDialog.getSaveFileName(self,'Create log','strobe-e42.jsonl','JSON Lines (*.jsonl)')
+        if not path:return
+        try:self.log=open(path,'x');self.last_log=time.monotonic();self.log_button.setText('Stop JSONL log')
+        except OSError as exc:QMessageBox.warning(self,'Logging',str(exc))
+    def tick(self):
+        now=time.monotonic()
+        if self.serial:
+            try:
+                for _ in range(4):
+                    data=self.serial.poll()
+                    if data is None:break
+                    if not data:raise OSError('USB disconnected')
+                    self.model.feed(data,now)
+                if now>=self.next_start and not self.model.fresh('status',now):
+                    self.serial.start();self.next_start=now+2
+            except (OSError,ValueError) as exc:
+                self.reset();self.render();self.state.setText('USB error: '+str(exc));return
+        if not self.serial or now<self.next_render:return
+        self.next_render=now+.5
+        if self.session_changes!=self.model.session_changes:
+            self.history.clear();self.history_at=-1;self.session_changes=self.model.session_changes
+        if self.model.new_capture:
+            self.edges=complete_edges(self.model.chunks) if self.model.compatible(now) else [];self.refresh_edges();self.model.new_capture=False
+        if self.model.compatible(now):
+            new=[e for e in self.model.events if e['host_s']>getattr(self,'history_at',-1)]
+            for e in new:self.history.append((e['host_s']-self.origin,values({e['op']:e['words']})))
+            if new:self.history_at=new[-1]['host_s']
+        if self.log and now-self.last_log>=1:
+            try:
+                row=dict(host_s=now-self.origin,telemetry=self.model.snapshot(now),
+                    measurements=[dict(e,host_s=e['host_s']-self.origin) for e in self.model.events if e['host_s']>self.last_log],
+                    capture_chunks=[dict(c,host_s=c['host_s']-self.origin) for c in self.model.chunks if c['host_s']>self.last_log],
+                    transitions=[dict(t,host_s=t['host_s']-self.origin) for t in self.model.transitions if t['host_s']>self.last_log])
+                self.log.write(json.dumps(row)+'\n');self.log.flush();self.last_log=now
+            except OSError as exc:self.stop_log();QMessageBox.warning(self,'Logging',str(exc))
+        self.render()
+    def refresh_edges(self):
+        current=self.edge_select.currentText();self.edge_select.blockSignals(True);self.edge_select.clear()
+        for key,_ in self.edges:
+            self.edge_select.addItem(f'Peer {key[0]:08X} • pulse {key[1]} • capture {key[2]} • '+('rising' if key[3] else 'falling'))
+        index=self.edge_select.findText(current)
+        self.edge_select.setCurrentIndex(index if index>=0 else len(self.edges)-1)
+        self.edge_select.blockSignals(False);self.draw_edge()
+    def draw_edge(self,*_):
+        idx=self.edge_select.currentIndex()
+        chosen=self.raw_mode.currentIndex()==1
+        cal=None;note=''
+        if chosen and 0<=idx<len(self.edges) and self.report:
+            cal=report_calibration(self.report,self.edges[idx][0][0])
+        if chosen:
+            note=' Calibrated offline; '+('nominal current scale.' if cal and not cal['current']['iref'] else 'stored current calibration.' if cal else 'matching baseline/final calibration unavailable.')
+        for i,ax in enumerate(self.rawaxes):
+            ax.clear();ax.set_ylabel(('BUS','Current','Collector')[i]+((' V',' A',' V')[i] if chosen else ' counts'))
+            if 0<=idx<len(self.edges) and (not chosen or cal):
+                vals=[]
+                for row in self.edges[idx][1]:
+                    try:
+                        vals.append((current(row[i],cal['current']) if i==1 else voltage(row[i],cal['fits']['bus' if i==0 else 'col'])) if chosen else row[i])
+                    except (ValueError,KeyError,TypeError,ZeroDivisionError):vals.append(float('nan'))
+                ax.plot([(j-32)*2 for j in range(128)],vals,linewidth=1)
+                ax.axvline(0,linestyle=':',color='grey')
+        self.rawaxes[-1].set_xlabel('Time from edge anchor (µs)')
+        self.raw_note.setText(f'{len(self.edges)} complete edge windows available; incomplete windows are not plotted.'+note)
+        self.rawcanvas.draw_idle()
+    def draw_history(self,*_):
+        self.ax.clear();name=self.metric.currentText()
+        if self.history:
+            end=self.history[-1][0];span=int(self.span.currentText())
+            # Group by actual operation; do not invent gaps from unrelated operations.
+            pts=[(t,d[name][0]) for t,d in self.history if t>=end-span and d[name][2] is not None]
+            if pts:self.ax.plot([p[0] for p in pts],[float('nan') if p[1] is None else p[1] for p in pts],marker='.',markersize=2)
+        self.ax.set_ylabel(name);self.ax.set_xlabel('Host time (s)');self.canvas.draw_idle()
+    def render(self):
+        now=time.monotonic();m=self.model
+        if self.report:
+            d=self.report['final'];ws={int(k):(0,int(k),r['peer'],r['id'],*r['words']) for k,r in d.get('measurements',{}).items()}
+            self.state.setText('OFFLINE REPORT — '+('complete' if self.report.get('complete') else 'incomplete')+'; historical status only')
+            lim=d.get('limits') if 'limits' not in d.get('stale',[]) else None
+            ws={k:w for k,w in ws.items() if k not in d.get('stale',[])}
+        elif self.serial:
+            d=m.data;good=m.compatible(now)
+            s=d.get('status',{}) if m.fresh('status',now) else {}
+            ws={k:w for k,w in m.messages.items() if good and m.fresh(k,now) and s}
+            lim=d.get('limits') if good and s and m.fresh('limits',now) else None
+            state=STATES[s['state']] if s and 0<=s['state']<len(STATES) else 'UNKNOWN'
+            label='E42 confirmed' if good and s else 'Awaiting compatible/fresh E42 telemetry'
+            self.state.setText(f'{label} | Main: {state} | Fault: {s.get("fault",NA)} | decode errors: {m.errors} | stream gaps: {m.gaps}')
+            d={k:v for k,v in d.items() if m.fresh(k,now)}
+            if not good:
+                d={k:v for k,v in d.items() if k in ('hmi_dma','diag','status')}
+        else:
+            d={};ws={};lim=None;self.state.setText('Disconnected')
+        fill(self.measure,[(k,fmt(v,u),pid) for k,(v,u,pid) in values(ws).items()])
+        tele=d.get('tele') or {};nv=d.get('nv') or {};diag=d.get('diag') or {};hmi=d.get('hmi_dma') or {}
+        self.config.setText(f'HMI FW: {version(hmi.get("version"))}  •  Main FW: {version(diag.get("version"))}  •  Caps: {diag.get("caps",NA)}\n'
+            f'BUS (live): {fmt(tele["bus_mv"]/1000,"V") if tele.get("bus_mv") is not None else NA}  •  Configured frequency: {fmt(tele["freq"]/100,"Hz") if "freq" in tele else NA}  •  Width: {fmt(tele.get("width"),"µs")}  •  Capacitance: {fmt(nv.get("cap"),"µF")}\n'
+            f'Actual measured width: {fmt(tele.get("measured_width"),"µs")}  •  Measured frequency: {fmt(tele["measured_freq"]/100,"Hz") if tele.get("measured_freq") is not None else NA}  •  Calibration mask: {nv.get("mask",NA)}  •  Generation: {nv.get("generation",NA)}')
+        fill(self.limits,limit_rows(lim))
+        self.limit_note.setText(f'Collector blanking: {lim["blank_us"]} µs • storage status: {lim["storage"]} • Main trip mask: 0x{lim["trip"]:X}' if lim else 'Limit telemetry unavailable / stale.')
+        self.diag.setPlainText(json.dumps(dict(d, **({'gui_decode_errors':m.errors,'gui_stream_gaps':m.gaps} if self.serial else {})),indent=2))
+        self.draw_history()
+    def closeEvent(self,event):
+        self.disconnect();event.accept()
