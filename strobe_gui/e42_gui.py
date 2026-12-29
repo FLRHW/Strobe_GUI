@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QFileDialog,QMessageBox,QPlainTextEdit)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current
+from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current,edge_generations,calibration_for_edge
 
 NA='—'
 def table(headers):
@@ -32,6 +32,7 @@ class MainWindow(QMainWindow):
         self.model=Model();self.serial=None;self.report=None;self.log=None
         self.history=deque(maxlen=10000);self.edges=[];self.next_render=0;self.next_start=0;self.last_log=0
         self.origin=time.monotonic();self.last_message=None;self.session_changes=0
+        self.generations={};self.reference_cal=None;self.last_plot_cal=None
         root=QWidget();self.setCentralWidget(root);layout=QVBoxLayout(root)
         bar=QHBoxLayout();layout.addLayout(bar)
         self.port=QComboBox();self.port.setEditable(True)
@@ -63,11 +64,15 @@ class MainWindow(QMainWindow):
         capture_controls.addWidget(self.follow_latest)
         self.edge_select=QComboBox();self.edge_select.currentIndexChanged.connect(self.select_edge)
         capture_controls.addWidget(self.edge_select,1)
-        self.raw_mode=QComboBox();self.raw_mode.addItems(['Raw ADC counts','Calibrated (offline report)']);self.raw_mode.currentTextChanged.connect(self.draw_edge);l.addWidget(self.raw_mode)
+        mode_controls=QHBoxLayout();l.addLayout(mode_controls)
+        self.raw_mode=QComboBox();self.raw_mode.addItems(['Raw ADC counts','Calibrated (V / A)']);self.raw_mode.setCurrentIndex(1)
+        self.raw_mode.currentTextChanged.connect(self.draw_edge);mode_controls.addWidget(self.raw_mode,1)
+        self.cal_button=QPushButton('Load calibration reference…');self.cal_button.setEnabled(False)
+        self.cal_button.clicked.connect(self.load_calibration);mode_controls.addWidget(self.cal_button)
         self.rawfig=Figure(figsize=(8,5),layout='tight');self.rawaxes=self.rawfig.subplots(3,1,sharex=True)
         self.rawcanvas=FigureCanvasQTAgg(self.rawfig);l.addWidget(self.rawcanvas,1)
         l.addWidget(QLabel('128 samples per complete edge, 2 µs/scan, nominal edge anchor at 0. Raw ADC counts; not oscilloscope bandwidth.'))
-        self.raw_note=QLabel();l.addWidget(self.raw_note)
+        self.raw_note=QLabel();self.raw_note.setWordWrap(True);l.addWidget(self.raw_note)
         page,l=self.page('Diagnostics')
         self.diag=QPlainTextEdit();self.diag.setReadOnly(True);l.addWidget(self.diag)
         self.tabs.currentChanged.connect(self.tab_changed)
@@ -85,6 +90,7 @@ class MainWindow(QMainWindow):
         self.connect_button.setText('Connect')
     def reset(self):
         self.disconnect();self.model=Model();self.report=None;self.history.clear();self.edges=[]
+        self.generations={};self.reference_cal=None;self.last_plot_cal=None;self.cal_button.setEnabled(False)
         self.edge_select.blockSignals(True);self.edge_select.clear();self.edge_select.blockSignals(False);self.follow_latest.setChecked(True);self.draw_edge();self.origin=time.monotonic();self.last_message=None;self.session_changes=0
         self.last_log=0;self.history_at=-1
     def connect(self):
@@ -108,7 +114,43 @@ class MainWindow(QMainWindow):
         except (OSError,ValueError,KeyError,TypeError) as exc:
             QMessageBox.warning(self,'Report',str(exc));return
         self.reset();self.report=r;self.edges=edges;self.history=history
+        self.generations=edge_generations(r['capture_chunks']);self.cal_button.setEnabled(True)
         self.refresh_edges();self.draw_edge();self.render()
+    def load_calibration(self):
+        if not self.report:return
+        path,_=QFileDialog.getOpenFileName(self,'Select matching E42 observation report','','JSON (*.json)')
+        if not path:return
+        try:
+            ref=read_report(path)
+            peer=(ref['final'].get('status') or {}).get('peer')
+            cal=report_calibration(ref,peer)
+            if not cal:raise ValueError('Reference report lacks matching complete calibration.')
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            QMessageBox.warning(self,'Calibration reference',str(exc));return
+        # Legacy log lacks per-capture calibration records. Only an explicitly
+        # selected same-board reference with matching metadata may be used.
+        if not self.report.get('snapshots') or not all(isinstance(s,dict) and 'generation' in s for s in self.report['snapshots']):
+            QMessageBox.warning(self,'Calibration reference','No legacy GUI calibration metadata to compare.');return
+        answer=QMessageBox.question(self,'Calibration reference',
+            f'Use generation {cal["generation"]} from this report for legacy captures with matching generation and mask? Confirm the same Main board and unchanged calibration. Values will be labelled reference-calibrated.')
+        if answer!=QMessageBox.StandardButton.Yes:return
+        self.reference_cal=cal;self.draw_edge()
+    def selected_calibration(self):
+        idx=self.edge_select.currentIndex()
+        if not 0<=idx<len(self.edges):return None,''
+        key=self.edges[idx][0]
+        if self.serial:
+            cal=calibration_for_edge(self.model.cal_records,self.generations,key)
+            return cal,'live saved calibration'
+        if self.report:
+            cal=report_calibration(self.report,key[0],key,self.generations)
+            if cal:return cal,'recorded calibration'
+            if self.reference_cal:
+                meta=[s for s in self.report.get('snapshots',[]) if s.get('peer')==key[0]]
+                cal=self.reference_cal
+                if meta and all(s.get('generation')==cal['generation'] and s.get('mask')==cal['mask'] for s in meta) and self.generations.get(key,cal['generation'])==cal['generation']:
+                    return cal,'user-confirmed reference calibration'
+        return None,''
     def toggle_log(self):
         if self.log:self.stop_log();return
         if not self.serial:
@@ -135,7 +177,7 @@ class MainWindow(QMainWindow):
         if self.session_changes!=self.model.session_changes:
             self.history.clear();self.history_at=-1;self.session_changes=self.model.session_changes
         if self.model.new_capture:
-            self.edges=complete_edges(self.model.chunks) if self.model.compatible(now) else [];self.refresh_edges();self.model.new_capture=False
+            self.edges=complete_edges(self.model.chunks) if self.model.compatible(now) else [];self.generations=edge_generations(self.model.chunks);self.refresh_edges();self.model.new_capture=False
         if self.model.compatible(now):
             new=[e for e in self.model.events if e['host_s']>getattr(self,'history_at',-1)]
             for e in new:self.history.append((e['host_s']-self.origin,values({e['op']:e['words']})))
@@ -165,8 +207,8 @@ class MainWindow(QMainWindow):
         index=self.edge_select.findText(current)
         self.edge_select.setCurrentIndex(len(self.edges)-1 if self.follow_latest.isChecked() or index<0 else index)
         self.edge_select.blockSignals(False)
-        if self.tabs.currentIndex()==2 and current!=self.edge_select.currentText():self.draw_edge()
-        self.update_raw_note()
+        if self.tabs.currentIndex()==2 and (current!=self.edge_select.currentText() or (self.raw_mode.currentIndex()==1 and self.selected_calibration()!=self.last_plot_cal)):self.draw_edge()
+        if self.raw_mode.currentIndex()==0:self.update_raw_note()
     def update_raw_note(self):
         count=len(self.edges)
         if self.serial:
@@ -179,12 +221,16 @@ class MainWindow(QMainWindow):
             self.raw_note.setText(f'{count} complete edge windows available.')
     def draw_edge(self,*_):
         idx=self.edge_select.currentIndex()
-        chosen=self.raw_mode.currentIndex()==1
-        cal=None;note=''
-        if chosen and 0<=idx<len(self.edges) and self.report:
-            cal=report_calibration(self.report,self.edges[idx][0][0])
-        if chosen:
-            note=' Calibrated offline; '+('nominal current scale.' if cal and not cal['current']['iref'] else 'stored current calibration.' if cal else 'matching baseline/final calibration unavailable.')
+        requested=self.raw_mode.currentIndex()==1
+        cal,source=self.selected_calibration() if requested else (None,'')
+        self.last_plot_cal=(cal,source)
+        chosen=bool(cal)
+        if requested and not cal:
+            note=' Calibration unavailable for this capture; displaying raw ADC counts.'
+            if self.report:note+=' For an older GUI log, load a matching calibration reference.'
+        elif chosen:
+            note=f' {source}, generation {cal["generation"]}; '+('nominal current scale.' if not cal['current']['iref'] else 'stored current calibration.')
+        else:note=''
         for i,ax in enumerate(self.rawaxes):
             ax.clear();ax.set_ylabel(('BUS','Current','Collector')[i]+((' V',' A',' V')[i] if chosen else ' counts'))
             if 0<=idx<len(self.edges) and (not chosen or cal):
@@ -196,7 +242,7 @@ class MainWindow(QMainWindow):
                 ax.plot([(j-32)*2 for j in range(128)],vals,linewidth=1)
                 ax.axvline(0,linestyle=':',color='grey')
         self.rawaxes[-1].set_xlabel('Time from edge anchor (µs)')
-        if self.serial and not chosen:self.update_raw_note()
+        if self.serial and not requested:self.update_raw_note()
         else:self.raw_note.setText(f'{len(self.edges)} complete edge windows available; incomplete windows are not plotted.'+note)
         self.rawcanvas.draw_idle()
     def draw_history(self,*_):

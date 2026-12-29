@@ -121,6 +121,57 @@ OP_FIELDS={
     42:('hmi_detail','rx_ok duplicate ore fe ne pe tx_dma reset recovery recovery_ms blocker denied'),
     43:('hmi_overview','sessions invalid_bi telemetry_hz rx_age_ms hmi_reason encoder_fresh encoder_width encoder_freq encoder_supply cap generation saved_mask')}
 
+class CalibrationRecord:
+    """Assemble saved point chunks; previews never become capture calibration."""
+    def __init__(self):
+        self.parts={};self.fits={};self.current=None
+    def feed(self,w):
+        op,peer,generation=w[1:4]
+        if op==23:
+            self.current=(peer,w[4],dict(zip(('izero','ihigh','iref'),w[13:16])))
+            return
+        flags,n,gain,err=w[4:8]
+        if flags&8:return
+        bit=flags&5;chunk=flags>>5
+        count=min(4,max(0,n-4*chunk))
+        if bit not in (1,4) or n>10 or chunk>2 or (chunk and not count):
+            raise ValueError('calibration chunk layout')
+        meta=(peer,generation,bool(flags&16),n,gain,err)
+        points=[list(w[8+2*j:10+2*j]) for j in range(count)]
+        if chunk==0:self.parts[bit]=(meta,points)
+        elif bit in self.parts and self.parts[bit][0]==meta and len(self.parts[bit][1])==4*chunk:
+            self.parts[bit][1].extend(points)
+        else:return
+        if len(self.parts[bit][1])==n:
+            self.fits[bit]=(meta,self.parts.pop(bit)[1])
+    def record(self,nv):
+        if not nv:return None
+        key=nv['peer'],nv['generation']
+        if not self.current or self.current[:2]!=key:return None
+        fits={}
+        for bit,name in ((1,'bus'),(4,'col')):
+            if bit not in self.fits:return None
+            meta,points=self.fits[bit]
+            if meta[:2]!=key or meta[2]!=bool(nv['mask']&bit):return None
+            if meta[2] and (len(points)<2 or any(a[0]>=b[0] or a[1]>=b[1] for a,b in zip(points,points[1:]))):return None
+            fits[name]=dict(valid=meta[2],points=points,gain_q20=meta[4],max_residual_mv=meta[5])
+        return dict(fits=fits,current=self.current[2],cap=nv['cap'],mask=nv['mask'],generation=nv['generation'])
+
+def capture_key(c):
+    return (c.get('peer'),c['pulse_id'],c['capture_id'],c['rising'])
+
+def edge_generations(chunks):
+    """A complete capture must have one known calibration generation across chunks."""
+    groups={}
+    for c in chunks:groups.setdefault(capture_key(c),set()).add(c.get('cal_generation'))
+    return {key:next(iter(g)) for key,g in groups.items() if len(g)==1 and None not in g}
+
+def calibration_for_edge(records,generations,key):
+    generation=generations.get(key)
+    if generation is None:return None
+    cal=records.get((key[0],generation))
+    return cal if cal and cal.get('mask')==7 else None
+
 class Model:
     def __init__(self):
         self.buf=bytearray();self.sync=False;self.discard=False
@@ -128,10 +179,12 @@ class Model:
         self.seq=self.uptime=self.peer=None;self.session_changes=0
         self.data={};self.at={};self.messages={};self.chunks=deque(maxlen=900)
         self.events=deque(maxlen=5000);self.transitions=deque(maxlen=5000);self.new_capture=False
+        self.calibration=CalibrationRecord();self.cal_records={}
     def clear_data(self):
         self.session_changes+=1
         self.data.clear();self.at.clear();self.messages.clear();self.chunks.clear()
         self.events.clear();self.new_capture=True
+        self.calibration=CalibrationRecord();self.cal_records.clear()
     def fresh(self,key,now):
         return now-self.at.get(key,-1e9)<2.5
     def compatible(self, now):
@@ -171,6 +224,8 @@ class Model:
             self.at['tele']=now
         elif typ==0x39 and boot==MAIN and self.peer is not None and self.fresh('status',now):
             c=capture_chunk(p);c.update(peer=self.peer,uptime_ms=uptime,sequence=seq,host_s=now)
+            nv=self.data.get('nv')
+            c['cal_generation']=nv['generation'] if nv and self.fresh('nv',now) else None
             self.chunks.append(c);self.new_capture=True
             return dict(capture=c)
         elif typ==0x34:
@@ -182,6 +237,8 @@ class Model:
                     self.clear_data();self.peer=peer
                 if peer!=self.peer:return
             elif op not in (39,40,42,43) or peer!=self.peer:return
+            if boot==MAIN and op in (22,23):
+                self.calibration.feed(w);self.update_calibration(now);return
             if op in OP_FIELDS and ((boot==USB)==(op in (39,40,42,43))):
                 key,names=OP_FIELDS[op]
                 d=dict(zip(names.split(),w[4:]),peer=peer,uptime=uptime)
@@ -204,8 +261,18 @@ class Model:
                 if state!={k:(self.data.get(key) or {}).get(k) for k in keys}:
                     self.transitions.append(dict(host_s=now,kind=key,**state))
             self.data[key]=d;self.at[key]=now
+            if key=='nv':self.update_calibration(now)
+    def update_calibration(self,now):
+        if not self.fresh('nv',now):return
+        nv=self.data.get('nv')
+        cal=self.calibration.record(nv)
+        if cal:
+            key=(nv['peer'],nv['generation'])
+            if self.cal_records.get(key)!=cal:
+                self.cal_records[key]=cal;self.new_capture=True
     def snapshot(self,now):
         return dict(self.data, measurements={str(k):dict(id=w[3],peer=w[2],words=list(w[4:])) for k,w in self.messages.items()},
+                    calibration_records=[dict(peer=peer,generation=gen,record=record) for (peer,gen),record in self.cal_records.items()],
                     decode_errors=self.errors,stream_errors=self.gaps,main_frames=self.frames,
                     stale=[k for k in self.at if not self.fresh(k,now)])
 
@@ -235,14 +302,24 @@ class Port:
 
 def read_report(path):
     if str(path).lower().endswith('.jsonl'):
-        r=dict(complete=False,measurements=[],capture_chunks=[],snapshots=[],transitions=[])
+        r=dict(complete=False,measurements=[],capture_chunks=[],snapshots=[],transitions=[],calibration_records=[])
+        records={};conflicts=set()
         with open(path) as f:
             for line in f:
                 d=json.loads(line)
                 r['final']=d['telemetry']
+                nv=d['telemetry'].get('nv')
+                if nv:
+                    meta={k:nv.get(k) for k in ('peer','generation','mask','cap')}
+                    if meta not in r['snapshots']:r['snapshots'].append(meta)
+                for item in d['telemetry'].get('calibration_records',[]):
+                    key=(item['peer'],item['generation'])
+                    if key in records and records[key]!=item:conflicts.add(key)
+                    records[key]=item
                 r['measurements'].extend(d.get('measurements',[]))
                 r['capture_chunks'].extend(d.get('capture_chunks',[]))
                 r['transitions'].extend(d.get('transitions',[]))
+        r['calibration_records']=[item for key,item in records.items() if key not in conflicts]
         r['note']='GUI log; not an E42 automated acceptance report'
     else:
         with open(path) as f: r=json.load(f)
@@ -276,7 +353,11 @@ def current(raw, fit):
         return x*fit["iref"]/span/1000
     return x*44/273/1000
 
-def report_calibration(report,peer):
+def report_calibration(report,peer,edge=None,generations=None):
+    if edge is not None and 'calibration_records' in report:
+        records={(i['peer'],i['generation']):i['record'] for i in report['calibration_records']}
+        return calibration_for_edge(records,generations if generations is not None else edge_generations(report['capture_chunks']),edge)
+
     baseline=report.get('baseline') or {}
     final=report.get('final') or {}
     cal=final.get('calibration_record')

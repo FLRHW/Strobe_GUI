@@ -48,6 +48,17 @@ jobs:
           assert window.edge_select.currentIndex()==0
           window.follow_latest.setChecked(True)
           assert window.edge_select.currentIndex()==2
+          assert window.rawaxes[0].get_ylabel()=='BUS counts'
+          assert len(window.rawaxes[0].lines)==2
+          key=window.edges[-1][0]
+          cal=dict(mask=7,generation=3,current=dict(izero=0,ihigh=0,iref=0),
+                   fits={name:dict(valid=True,points=[[0,0],[2000000,500000]]) for name in ('bus','col')})
+          window.report=dict(calibration_records=[dict(peer=key[0],generation=3,record=cal)])
+          window.generations={key:3}
+          window.draw_edge()
+          assert window.rawaxes[0].get_ylabel()=='BUS V'
+          assert len(window.rawaxes[0].lines)==2
+          assert 'recorded calibration' in window.raw_note.text()
           app.processEvents()
           window.close()
           PY

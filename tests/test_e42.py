@@ -70,3 +70,40 @@ class E42Tests(unittest.TestCase):
         self.assertEqual(len(m.chunks),10)
         m.feed(wire(16,8,0,[1]*12,seq=4),3)
         self.assertEqual(len(m.chunks),0)
+
+    def test_saved_calibration_chunks_and_generation(self):
+        m=Model();m.feed(b'\0'+wire(16,7,0,[1]*12),1)
+        nv=[2,7,3,0,0,0,5,0,0,1,0,0]
+        m.feed(wire(20,7,0,nv,seq=2),1)
+        # One saved chunk per voltage channel, plus current scale metadata.
+        m.feed(wire(22,7,3,[17,2,1,0,0,0,2000000,500000,0,0,0,0],seq=3),1)
+        m.feed(wire(22,7,3,[20,2,1,0,0,0,2000000,400000,0,0,0,0],seq=4),1)
+        m.feed(wire(23,7,0,[3,0,0,0,0,0,0,0,0,0,0,0],seq=5),1)
+        cal=m.cal_records[(7,3)]
+        self.assertEqual(voltage(1000,cal['fits']['bus']),250)
+        self.assertEqual(voltage(1000,cal['fits']['col']),200)
+        self.assertAlmostEqual(current(100,cal['current']),100*44/273)
+        k=(7,12,23,True)
+        chunk=dict(peer=7,pulse_id=12,capture_id=23,rising=True,cal_generation=3)
+        self.assertEqual(calibration_for_edge(m.cal_records,edge_generations([chunk]),k),cal)
+        self.assertIsNone(calibration_for_edge(m.cal_records,edge_generations([chunk,dict(chunk,cal_generation=4)]),k))
+        self.assertEqual(m.snapshot(1)['calibration_records'][0]['generation'],3)
+        # A preview must not replace a saved fit.
+        m.feed(wire(22,7,99,[25,2,1,0,0,0,2000000,1000,0,0,0,0],seq=6),1)
+        self.assertEqual(m.cal_records[(7,3)],cal)
+        m.feed(wire(20,7,0,[2,7,4]+nv[3:],seq=7),1)
+        self.assertNotIn((7,4),m.cal_records)
+
+    def test_jsonl_calibration_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        cal=dict(mask=7,generation=3)
+        chunk=dict(peer=7,pulse_id=12,capture_id=23,rising=True,cal_generation=3)
+        entry=dict(peer=7,generation=3,record=cal)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'test.jsonl'
+            row=dict(telemetry=dict(calibration_records=[entry],nv=dict(peer=7,generation=3,mask=7,cap=2)),capture_chunks=[chunk])
+            path.write_text(json.dumps(row)+'\n'+json.dumps(dict(telemetry={},capture_chunks=[]))+'\n')
+            r=read_report(path)
+            self.assertEqual(report_calibration(r,7,(7,12,23,True)),cal)
+            self.assertIsNone(report_calibration(r,8,(8,12,23,True)))

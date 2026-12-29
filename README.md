@@ -1,5 +1,7 @@
 # Strobe GUI — E42 monitor
 
+Calibrated (V / A) is now the default on Raw capture. The GUI assembles saved Main calibration point chunks and current scaling, matches the capture generation, and records coefficients in JSONL. Raw counts are shown with correct units until matching calibration arrives. Older GUI logs can be opened and calibrated using Load calibration reference… with a matching E42 observation JSON, provided the operator confirms same Main board and unchanged calibration and recorded generation/mask match. Earlier description of offline-only calibrated plotting below is historical.
+
 Raw capture follows the newest complete window by default; manually selecting an older capture pauses following. Re-enable Follow latest capture to resume. E42 Main selects at most two pulse pairs per second; incomplete windows are omitted. Complete buffered captures survive unrelated sequence gaps.
 
 E42 mode supports HMI 2.1.27 / Main 2.0.21, capabilities FF, contract 3901. No firmware change is needed.
