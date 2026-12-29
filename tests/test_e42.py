@@ -57,3 +57,16 @@ class E42Tests(unittest.TestCase):
         m.feed(wire(39,7,HMI_VERSION,[0]*12,boot=USB),2)
         self.assertTrue(m.compatible(2))
         self.assertFalse(m.compatible(5))
+
+    def test_sequence_gap_keeps_complete_edge_and_peer_change_clears(self):
+        m=Model()
+        m.feed(b'\0'+wire(16,7,0,[1]*12),1)
+        chunks=[dict(peer=7,pulse_id=2,capture_id=3,rising=True,anchor_scan=10,pre_scans=32,total_scans=128,offset=i,samples=[[1,2,3]]*min(15,128-i),host_s=1) for i in range(0,128,15)]
+        m.chunks.extend(chunks)
+        m.chunks.append(dict(chunks[0],capture_id=4,rising=False))
+        m.feed(wire(16,7,0,[1]*12,seq=3),2)
+        self.assertEqual(m.gaps,1)
+        self.assertEqual(len(complete_edges(m.chunks)),1)
+        self.assertEqual(len(m.chunks),10)
+        m.feed(wire(16,8,0,[1]*12,seq=4),3)
+        self.assertEqual(len(m.chunks),0)

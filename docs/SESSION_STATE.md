@@ -1,5 +1,9 @@
 # Session state — 2026-12-13
 
+## 2026-12-29 — E42 GUI capture follow-up
+
+Owner confirmed GUI dependencies and general operation; reported infrequent/slow raw capture updates. Screenshot: Main RUNNING, fault 0, decode errors 0, stream gaps 28, seven complete buffered windows. Source inspection confirmed Main selection up to two pulse pairs per second, and GUI held selection until eviction and cleared all buffered chunks on any Main sequence gap. GUI fixed to follow newest complete capture by default, pause on manual selection, retain complete captures across gaps (still reject incomplete windows), reduce hidden graph rendering and show buffer/capture age. 12/12 core regressions locally; CI exercises follow/pause/resume in Qt. No Main or HMI changes. Owner corrected a scope wiring mistake: previous CH2 traces were IGBT emitter, not collector, and new CH2 is collector. Earlier scope-based VCOL interpretations must not be used as collector validation; firmware measurement data unaffected by the probe identification alone. Corrected screenshot shows collector rise after current tail; peak transient remains unquantified. GUI log requested for stream-gap diagnosis if needed.
+
 ## 2026-12-29 — E42 GUI increment (branch e42)
 
 Implemented separate binary E42 read-only mode, legacy preserved. HMI 2.1.27/Main 2.0.21 existing accepted isolated firmware unchanged. Exact capabilities and contract checks, COBS/CRC, same-peer reports, reset/freshness handling, limits, diagnostic flags, history, raw edge windows and offline calibrated plots; logs in JSONL and offline E42 report import. No GUI control commands or safety claims. Collector OFF remains diagnostic. Existing E42 CLI stays separate and is not to run concurrently. Main/HMI remain authoritative.

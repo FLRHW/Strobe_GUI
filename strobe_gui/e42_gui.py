@@ -5,7 +5,7 @@ import time
 from collections import deque
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
-    QComboBox,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
+    QComboBox,QCheckBox,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
     QFileDialog,QMessageBox,QPlainTextEdit)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -57,14 +57,20 @@ class MainWindow(QMainWindow):
         self.limit_note=QLabel();self.limit_note.setWordWrap(True);l.addWidget(self.limit_note)
         l.addWidget(QLabel('VCOL OFF is a measured quantity, not a fourth configurable protection threshold.'))
         page,l=self.page('Raw capture')
-        self.edge_select=QComboBox();self.edge_select.currentIndexChanged.connect(self.draw_edge);l.addWidget(self.edge_select)
+        capture_controls=QHBoxLayout();l.addLayout(capture_controls)
+        self.follow_latest=QCheckBox('Follow latest capture');self.follow_latest.setChecked(True)
+        self.follow_latest.toggled.connect(lambda _:self.refresh_edges())
+        capture_controls.addWidget(self.follow_latest)
+        self.edge_select=QComboBox();self.edge_select.currentIndexChanged.connect(self.select_edge)
+        capture_controls.addWidget(self.edge_select,1)
         self.raw_mode=QComboBox();self.raw_mode.addItems(['Raw ADC counts','Calibrated (offline report)']);self.raw_mode.currentTextChanged.connect(self.draw_edge);l.addWidget(self.raw_mode)
         self.rawfig=Figure(figsize=(8,5),layout='tight');self.rawaxes=self.rawfig.subplots(3,1,sharex=True)
-        self.rawcanvas=FigureCanvasQTAgg(self.rawfig);l.addWidget(self.rawcanvas)
+        self.rawcanvas=FigureCanvasQTAgg(self.rawfig);l.addWidget(self.rawcanvas,1)
         l.addWidget(QLabel('128 samples per complete edge, 2 µs/scan, nominal edge anchor at 0. Raw ADC counts; not oscilloscope bandwidth.'))
         self.raw_note=QLabel();l.addWidget(self.raw_note)
         page,l=self.page('Diagnostics')
         self.diag=QPlainTextEdit();self.diag.setReadOnly(True);l.addWidget(self.diag)
+        self.tabs.currentChanged.connect(self.tab_changed)
         self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(25)
         self.render()
     def page(self,name):
@@ -79,7 +85,7 @@ class MainWindow(QMainWindow):
         self.connect_button.setText('Connect')
     def reset(self):
         self.disconnect();self.model=Model();self.report=None;self.history.clear();self.edges=[]
-        self.edge_select.clear();self.origin=time.monotonic();self.last_message=None;self.session_changes=0
+        self.edge_select.blockSignals(True);self.edge_select.clear();self.edge_select.blockSignals(False);self.follow_latest.setChecked(True);self.draw_edge();self.origin=time.monotonic();self.last_message=None;self.session_changes=0
         self.last_log=0;self.history_at=-1
     def connect(self):
         if self.serial:
@@ -102,7 +108,7 @@ class MainWindow(QMainWindow):
         except (OSError,ValueError,KeyError,TypeError) as exc:
             QMessageBox.warning(self,'Report',str(exc));return
         self.reset();self.report=r;self.edges=edges;self.history=history
-        self.refresh_edges();self.render()
+        self.refresh_edges();self.draw_edge();self.render()
     def toggle_log(self):
         if self.log:self.stop_log();return
         if not self.serial:
@@ -143,13 +149,34 @@ class MainWindow(QMainWindow):
                 self.log.write(json.dumps(row)+'\n');self.log.flush();self.last_log=now
             except OSError as exc:self.stop_log();QMessageBox.warning(self,'Logging',str(exc))
         self.render()
+    def tab_changed(self,index):
+        if index==0:self.draw_history()
+        if index==2:self.draw_edge()
+        if index==3:self.render()
+    def select_edge(self,*_):
+        # A manual historical choice pauses live following.
+        self.follow_latest.blockSignals(True);self.follow_latest.setChecked(False);self.follow_latest.blockSignals(False)
+        self.draw_edge()
     def refresh_edges(self):
-        current=self.edge_select.currentText();self.edge_select.blockSignals(True);self.edge_select.clear()
+        current=self.edge_select.currentText()
+        self.edge_select.blockSignals(True);self.edge_select.clear()
         for key,_ in self.edges:
             self.edge_select.addItem(f'Peer {key[0]:08X} • pulse {key[1]} • capture {key[2]} • '+('rising' if key[3] else 'falling'))
         index=self.edge_select.findText(current)
-        self.edge_select.setCurrentIndex(index if index>=0 else len(self.edges)-1)
-        self.edge_select.blockSignals(False);self.draw_edge()
+        self.edge_select.setCurrentIndex(len(self.edges)-1 if self.follow_latest.isChecked() or index<0 else index)
+        self.edge_select.blockSignals(False)
+        if self.tabs.currentIndex()==2 and current!=self.edge_select.currentText():self.draw_edge()
+        self.update_raw_note()
+    def update_raw_note(self):
+        count=len(self.edges)
+        if self.serial:
+            chunks=self.model.chunks
+            groups={(c.get('peer'),c['pulse_id'],c['capture_id'],c['rising']) for c in chunks}
+            latest=max((c['host_s'] for c in chunks),default=None)
+            age=f'{time.monotonic()-latest:.1f} s since last chunk' if latest is not None else 'no raw chunks yet'
+            self.raw_note.setText(f'{count} complete / {len(groups)} buffered edge windows • {age} • Main capture selection: up to 2 pulse pairs/s')
+        elif not self.report:
+            self.raw_note.setText(f'{count} complete edge windows available.')
     def draw_edge(self,*_):
         idx=self.edge_select.currentIndex()
         chosen=self.raw_mode.currentIndex()==1
@@ -169,7 +196,8 @@ class MainWindow(QMainWindow):
                 ax.plot([(j-32)*2 for j in range(128)],vals,linewidth=1)
                 ax.axvline(0,linestyle=':',color='grey')
         self.rawaxes[-1].set_xlabel('Time from edge anchor (µs)')
-        self.raw_note.setText(f'{len(self.edges)} complete edge windows available; incomplete windows are not plotted.'+note)
+        if self.serial and not chosen:self.update_raw_note()
+        else:self.raw_note.setText(f'{len(self.edges)} complete edge windows available; incomplete windows are not plotted.'+note)
         self.rawcanvas.draw_idle()
     def draw_history(self,*_):
         self.ax.clear();name=self.metric.currentText()
@@ -206,7 +234,8 @@ class MainWindow(QMainWindow):
             f'Actual measured width: {fmt(tele.get("measured_width"),"µs")}  •  Measured frequency: {fmt(tele["measured_freq"]/100,"Hz") if tele.get("measured_freq") is not None else NA}  •  Calibration mask: {nv.get("mask",NA)}  •  Generation: {nv.get("generation",NA)}')
         fill(self.limits,limit_rows(lim))
         self.limit_note.setText(f'Collector blanking: {lim["blank_us"]} µs • storage status: {lim["storage"]} • Main trip mask: 0x{lim["trip"]:X}' if lim else 'Limit telemetry unavailable / stale.')
-        self.diag.setPlainText(json.dumps(dict(d, **({'gui_decode_errors':m.errors,'gui_stream_gaps':m.gaps} if self.serial else {})),indent=2))
-        self.draw_history()
+        if self.tabs.currentIndex()==3:self.diag.setPlainText(json.dumps(dict(d, **({'gui_decode_errors':m.errors,'gui_stream_gaps':m.gaps} if self.serial else {})),indent=2))
+        if self.tabs.currentIndex()==0:self.draw_history()
+        if self.tabs.currentIndex()==2 and self.raw_mode.currentIndex()==0:self.update_raw_note()
     def closeEvent(self,event):
         self.disconnect();event.accept()

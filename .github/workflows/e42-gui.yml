@@ -33,5 +33,21 @@ jobs:
           window.show()
           app.processEvents()
           assert window.tabs.count()==4
+          window.tabs.setCurrentIndex(2)
+          samples=[[0,0,0]]*128
+          window.edges=[((7,1,1,True),samples)]
+          window.refresh_edges()
+          assert window.edge_select.currentIndex()==0
+          window.edges.append(((7,1,2,False),samples))
+          window.refresh_edges()
+          assert window.edge_select.currentIndex()==1
+          window.edge_select.setCurrentIndex(0)
+          assert not window.follow_latest.isChecked()
+          window.edges.append(((7,2,3,True),samples))
+          window.refresh_edges()
+          assert window.edge_select.currentIndex()==0
+          window.follow_latest.setChecked(True)
+          assert window.edge_select.currentIndex()==2
+          app.processEvents()
           window.close()
           PY

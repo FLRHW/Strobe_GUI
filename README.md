@@ -1,5 +1,7 @@
 # Strobe GUI — E42 monitor
 
+Raw capture follows the newest complete window by default; manually selecting an older capture pauses following. Re-enable Follow latest capture to resume. E42 Main selects at most two pulse pairs per second; incomplete windows are omitted. Complete buffered captures survive unrelated sequence gaps.
+
 E42 mode supports HMI 2.1.27 / Main 2.0.21, capabilities FF, contract 3901. No firmware change is needed.
 
 ```sh

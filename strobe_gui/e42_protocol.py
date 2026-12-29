@@ -156,7 +156,9 @@ class Model:
             if self.uptime is not None and (uptime-self.uptime)&0xffffffff>=0x80000000:
                 self.clear_data();self.peer=None;self.seq=None;self.gaps+=1
             if self.seq is not None and seq!=(self.seq+1)&65535:
-                self.gaps+=1;self.chunks.clear();self.new_capture=True
+                # A sequence gap does not invalidate already complete captures.
+                # Missing chunks are independently detected by complete_edges().
+                self.gaps+=1
             self.seq,self.uptime=seq,uptime
         self.frames+=1
         if typ==0x36 and boot==MAIN:
