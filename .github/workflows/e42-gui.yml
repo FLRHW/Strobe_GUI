@@ -26,6 +26,10 @@ jobs:
           /usr/bin/python3 -m strobe_gui --e42 --check
           /usr/bin/python3 -m strobe_gui --check
           /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          from PyQt6.QtCore import QSettings
           from PyQt6.QtWidgets import QApplication
           from strobe_gui.e42_gui import MainWindow
           app=QApplication([])
@@ -72,5 +76,30 @@ jobs:
           assert len(window.rawaxes[0].lines)==2
           assert 'recorded calibration' in window.raw_note.text()
           app.processEvents()
+          # Test directory persistence without touching the user's settings or USB.
+          with TemporaryDirectory() as directory:
+              base=Path(directory)
+              logfile=base/'logs'/'test.jsonl'
+              logfile.parent.mkdir()
+              settings_path=str(base/'settings.ini')
+              window.settings=QSettings(settings_path,QSettings.Format.IniFormat)
+              window.serial=object()
+              assert Path(window.initial_log_path()).parent==Path.cwd()
+              with patch('strobe_gui.e42_gui.QFileDialog.getSaveFileName',return_value=(str(logfile),'')):
+                  window.toggle_log()
+              assert logfile.exists() and window.log is not None
+              window.stop_log()
+              window.settings=QSettings(settings_path,QSettings.Format.IniFormat)
+              assert Path(window.initial_log_path()).parent==logfile.parent
+              with patch('strobe_gui.e42_gui.QFileDialog.getSaveFileName',return_value=('', '')):
+                  window.toggle_log()
+              assert window.log is None and Path(window.initial_log_path()).parent==logfile.parent
+              with patch('strobe_gui.e42_gui.QFileDialog.getSaveFileName',return_value=(str(logfile),'')), patch('strobe_gui.e42_gui.QMessageBox.warning'):
+                  window.toggle_log()
+              assert window.log is None and logfile.stat().st_size==0
+              logfile.unlink()
+              logfile.parent.rmdir()
+              assert Path(window.initial_log_path()).parent==Path.cwd()
+              window.serial=None
           window.close()
           PY

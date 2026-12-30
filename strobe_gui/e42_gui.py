@@ -3,7 +3,8 @@ import glob
 import json
 import time
 from collections import deque
-from PyQt6.QtCore import QTimer
+from pathlib import Path
+from PyQt6.QtCore import QTimer,QSettings
 from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QComboBox,QCheckBox,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
     QFileDialog,QMessageBox,QPlainTextEdit)
@@ -29,6 +30,7 @@ def fmt(v,unit=''):
 class MainWindow(QMainWindow):
     def __init__(self,port):
         super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E42')
+        self.settings=QSettings('FLRHW','StrobeMonitorE42')
         self.model=Model();self.serial=None;self.report=None;self.log=None
         self.history=deque(maxlen=10000);self.edges=[];self.next_render=0;self.next_start=0;self.last_log=0
         self.origin=time.monotonic();self.last_message=None;self.session_changes=0
@@ -154,14 +156,21 @@ class MainWindow(QMainWindow):
                 if meta and all(s.get('generation')==cal['generation'] and s.get('mask')==cal['mask'] for s in meta) and self.generations.get(key,cal['generation'])==cal['generation']:
                     return cal,'user-confirmed reference calibration'
         return None,''
+    def initial_log_path(self):
+        folder=Path(self.settings.value('logging/lastDirectory',str(Path.cwd()),type=str))
+        if not folder.is_dir():folder=Path.cwd()
+        return str(folder/'strobe-e42.jsonl')
     def toggle_log(self):
         if self.log:self.stop_log();return
         if not self.serial:
             QMessageBox.information(self,'Logging','Connect to the E42 USB stream first.');return
-        path,_=QFileDialog.getSaveFileName(self,'Create log','strobe-e42.jsonl','JSON Lines (*.jsonl)')
+        path,_=QFileDialog.getSaveFileName(self,'Create log',self.initial_log_path(),'JSON Lines (*.jsonl)')
         if not path:return
-        try:self.log=open(path,'x');self.last_log=time.monotonic();self.log_button.setText('Stop JSONL log')
-        except OSError as exc:QMessageBox.warning(self,'Logging',str(exc))
+        try:self.log=open(path,'x')
+        except OSError as exc:QMessageBox.warning(self,'Logging',str(exc));return
+        self.settings.setValue('logging/lastDirectory',str(Path(path).absolute().parent))
+        self.settings.sync()
+        self.last_log=time.monotonic();self.log_button.setText('Stop JSONL log')
     def tick(self):
         now=time.monotonic()
         if self.serial:
