@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QFileDialog,QMessageBox,QPlainTextEdit)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current,edge_generations,calibration_for_edge
+from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current,edge_generations,calibration_for_edge,persistence_indices
 
 NA='—'
 def table(headers):
@@ -29,7 +29,7 @@ def fmt(v,unit=''):
 
 class MainWindow(QMainWindow):
     def __init__(self,port):
-        super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E42')
+        super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E43')
         self.settings=QSettings('FLRHW','StrobeMonitorE42')
         self.model=Model();self.serial=None;self.report=None;self.log=None
         self.history=deque(maxlen=10000);self.edges=[];self.next_render=0;self.next_start=0;self.last_log=0
@@ -72,6 +72,8 @@ class MainWindow(QMainWindow):
         mode_controls=QHBoxLayout();l.addLayout(mode_controls)
         self.raw_mode=QComboBox();self.raw_mode.addItems(['Raw ADC counts','Calibrated (V / A)']);self.raw_mode.setCurrentIndex(1)
         self.raw_mode.currentTextChanged.connect(self.draw_edge);mode_controls.addWidget(self.raw_mode,1)
+        self.persistence=QComboBox();self.persistence.addItems(['Off','5 captures','10 captures','20 captures'])
+        self.persistence.currentIndexChanged.connect(self.draw_edge);mode_controls.addWidget(QLabel('Persistence'));mode_controls.addWidget(self.persistence)
         self.cal_button=QPushButton('Load calibration reference…');self.cal_button.setEnabled(False)
         self.cal_button.clicked.connect(self.load_calibration);mode_controls.addWidget(self.cal_button)
         self.rawfig=Figure(figsize=(8,5),layout='tight');self.rawaxes=self.rawfig.subplots(3,1,sharex=True)
@@ -108,7 +110,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:QMessageBox.warning(self,'USB',str(exc))
         self.render()
     def open_report(self):
-        path,_=QFileDialog.getOpenFileName(self,'Open observation report','','JSON / JSONL (*.json *.jsonl)')
+        path,_=QFileDialog.getOpenFileName(self,'Open observation report',str(Path(self.initial_log_path()).parent),'JSON / JSONL (*.json *.jsonl)')
         if not path:return
         try:
             r=read_report(path)
@@ -140,8 +142,8 @@ class MainWindow(QMainWindow):
             f'Use generation {cal["generation"]} from this report for legacy captures with matching generation and mask? Confirm the same Main board and unchanged calibration. Values will be labelled reference-calibrated.')
         if answer!=QMessageBox.StandardButton.Yes:return
         self.reference_cal=cal;self.draw_edge()
-    def selected_calibration(self):
-        idx=self.edge_select.currentIndex()
+    def selected_calibration(self,idx=None):
+        if idx is None:idx=self.edge_select.currentIndex()
         if not 0<=idx<len(self.edges):return None,''
         key=self.edges[idx][0]
         if self.serial:
@@ -255,12 +257,16 @@ class MainWindow(QMainWindow):
         for i,ax in enumerate(self.rawaxes):
             ax.clear();ax.set_ylabel(('BUS','Current','Collector')[i]+((' V',' A',' V')[i] if chosen else ' counts'))
             if 0<=idx<len(self.edges) and (not chosen or cal):
-                vals=[]
-                for row in self.edges[idx][1]:
-                    try:
-                        vals.append((current(row[i],cal['current']) if i==1 else voltage(row[i],cal['fits']['bus' if i==0 else 'col'])) if chosen else row[i])
-                    except (ValueError,KeyError,TypeError,ZeroDivisionError):vals.append(float('nan'))
-                ax.plot([(j-32)*2 for j in range(128)],vals,linewidth=1)
+                count=(0,5,10,20)[self.persistence.currentIndex()]
+                indices=persistence_indices(self.edges,idx,count,
+                    (lambda j:self.selected_calibration(j)[0]) if chosen else None)
+                for j in indices:
+                    vals=[]
+                    for row in self.edges[j][1]:
+                        try:
+                            vals.append((current(row[i],cal['current']) if i==1 else voltage(row[i],cal['fits']['bus' if i==0 else 'col'])) if chosen else row[i])
+                        except (ValueError,KeyError,TypeError,ZeroDivisionError):vals.append(float('nan'))
+                    ax.plot([(n-32)*2 for n in range(128)],vals,linewidth=1,color='tab:blue',alpha=1 if j==idx else .18)
                 ax.axvline(0,linestyle=':',color='grey')
         self.rawaxes[-1].set_xlabel('Time from edge anchor (µs)')
         if self.serial and not requested:self.update_raw_note()
@@ -289,7 +295,7 @@ class MainWindow(QMainWindow):
             ws={k:w for k,w in m.messages.items() if good and m.fresh(k,now) and s}
             lim=d.get('limits') if good and s and m.fresh('limits',now) else None
             state=STATES[s['state']] if s and 0<=s['state']<len(STATES) else 'UNKNOWN'
-            label='E42 confirmed' if good and s else 'Awaiting compatible/fresh E42 telemetry'
+            label=('E43 confirmed' if self.model.data['diag']['version']==0x020016 else 'E42 confirmed') if good and s else 'Awaiting compatible/fresh E42/E43 telemetry'
             self.state.setText(f'{label} | Main: {state} | Fault: {s.get("fault",NA)} | decode errors: {m.errors} | stream gaps: {m.gaps}')
             d={k:v for k,v in d.items() if m.fresh(k,now)}
             if not good:

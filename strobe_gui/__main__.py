@@ -4,7 +4,7 @@ import sys
 
 def main():
     p = argparse.ArgumentParser(description='Read-only Strobe monitor')
-    p.add_argument('--e42', action='store_true', help='E42 binary monitor (read-only)')
+    p.add_argument('--e42', '--e43', dest='e42', action='store_true', help='E42/E43 binary monitor (read-only)')
     p.add_argument('--demo', action='store_true', help='PC-only simulated data; no USB access')
     p.add_argument('--port', default='/dev/ttyACM0')
     p.add_argument('--check', action='store_true', help='check GUI dependencies without opening a device')

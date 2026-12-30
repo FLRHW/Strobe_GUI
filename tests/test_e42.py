@@ -15,6 +15,19 @@ def wire(op,peer,ident,words,seq=1,boot=MAIN,uptime=100):
     return bytes(out)+b'\0'
 
 class E42Tests(unittest.TestCase):
+    def test_persistence_matching(self):
+        edges=[((1,1,1,True),[]),((1,1,2,False),[]),((2,1,3,True),[]),
+               ((1,2,4,True),[]),((1,3,5,True),[])]
+        self.assertEqual(persistence_indices(edges,4,0),[4])
+        self.assertEqual(persistence_indices(edges,4,2),[3,4])
+        self.assertEqual(persistence_indices(edges,4,5),[0,3,4])
+        self.assertEqual(persistence_indices(edges,4,5,lambda i: i!=3),[0,4])
+    def test_e43_contract(self):
+        m=Model()
+        m.feed(b'\0'+wire(16,7,0,[1]*12),1)
+        m.feed(wire(29,7,0,[0]*8+[0x020016|255<<24,0x3901<<16,0,0],2),2)
+        m.feed(wire(39,7,0x02011c,[0]*12,boot=USB),2)
+        self.assertTrue(m.compatible(2))
     def test_frame_and_fragmentation(self):
         m=Model()
         status=wire(16,7,0,[1,0,0,1,0,0,1,0,0,0,1,0])

@@ -189,8 +189,8 @@ class Model:
         return now-self.at.get(key,-1e9)<2.5
     def compatible(self, now):
         return (self.fresh('diag',now) and self.fresh('hmi_dma',now) and
-                self.data['diag']['version']==MAIN_VERSION and self.data['diag']['caps']==255 and self.data['diag']['contract']==0x3901 and
-                self.data['hmi_dma']['version']==HMI_VERSION and self.data['hmi_dma']['peer']==self.peer)
+                self.data['diag']['version'] in (MAIN_VERSION,0x020016) and self.data['diag']['caps']==255 and self.data['diag']['contract']==0x3901 and
+                (self.data['diag']['version'],self.data['hmi_dma']['version']) in ((MAIN_VERSION,HMI_VERSION),(0x020016,0x02011c)) and self.data['hmi_dma']['peer']==self.peer)
     def feed(self,data,now):
         for b in data:
             if b:
@@ -366,3 +366,18 @@ def report_calibration(report,peer,edge=None,generations=None):
     if any((x.get('status') or {}).get('peer')!=peer for x in (baseline,final)):
         return None
     return cal
+
+def persistence_indices(edges,idx,count,calibration=None):
+    """Indices in capture order, selected edge last; no cross-peer/polarity overlay."""
+    if not 0<=idx<len(edges):return []
+    key=edges[idx][0]
+    selected=calibration(idx) if calibration is not None else None
+    last=[]
+    if count>1:
+        for j in range(idx-1,-1,-1):
+            other=edges[j][0]
+            if other[0]!=key[0] or other[3]!=key[3]:continue
+            if calibration is not None and calibration(j)!=selected:continue
+            last.append(j)
+            if len(last)>=count-1:break
+    return list(reversed(last))+[idx]
