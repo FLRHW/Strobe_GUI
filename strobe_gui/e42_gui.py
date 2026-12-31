@@ -7,10 +7,12 @@ from pathlib import Path
 from PyQt6.QtCore import QTimer,QSettings
 from PyQt6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QComboBox,QCheckBox,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
-    QFileDialog,QMessageBox,QPlainTextEdit)
+    QFileDialog,QMessageBox,QPlainTextEdit,QDoubleSpinBox,QSpinBox)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from .e42_protocol import Model,Port,STATES,FIELDS,values,limit_rows,complete_edges,read_report,version,report_calibration,voltage,current,edge_generations,calibration_for_edge,persistence_indices
+
+from .e44_control import Controller,exact_pair,reduction_blocker
 
 NA='—'
 def table(headers):
@@ -29,9 +31,9 @@ def fmt(v,unit=''):
 
 class MainWindow(QMainWindow):
     def __init__(self,port):
-        super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E43')
+        super().__init__();self.resize(1100,800);self.setWindowTitle('Strobe Monitor — E44 / E43 firmware')
         self.settings=QSettings('FLRHW','StrobeMonitorE42')
-        self.model=Model();self.serial=None;self.report=None;self.log=None
+        self.model=Model();self.serial=None;self.report=None;self.log=None;self.control=Controller()
         self.history=deque(maxlen=10000);self.edges=[];self.next_render=0;self.next_start=0;self.last_log=0
         self.origin=time.monotonic();self.last_message=None;self.session_changes=0
         self.generations={};self.reference_cal=None;self.last_plot_cal=None
@@ -44,7 +46,10 @@ class MainWindow(QMainWindow):
         self.log_button=QPushButton('Start JSONL log');self.log_button.clicked.connect(self.toggle_log)
         for w in (QLabel('USB port'),self.port,self.connect_button,open_button,self.log_button):bar.addWidget(w)
         self.state=QLabel('Disconnected');layout.addWidget(self.state)
-        layout.addWidget(QLabel('READ ONLY • reported data, not an independent protection or safety indication'))
+        actions=QHBoxLayout();layout.addLayout(actions)
+        self.disable_button=QPushButton('DISARM');self.disable_button.clicked.connect(self.disable_output);actions.addWidget(self.disable_button)
+        self.control_status=QLabel();self.control_status.setWordWrap(True);actions.addWidget(self.control_status,1)
+        layout.addWidget(QLabel('Initial setpoints and output enable: physical HMI. Software DISARM is not an independent hardware cutoff.'))
         self.tabs=QTabWidget();layout.addWidget(self.tabs)
         page,l=self.page('Measurements')
         self.measure=table(('Measurement','Value','Report pulse ID'));l.addWidget(self.measure)
@@ -57,6 +62,14 @@ class MainWindow(QMainWindow):
         page,l=self.page('Limits & configuration')
         self.config=QLabel();self.config.setWordWrap(True);l.addWidget(self.config)
         self.limits=table(('Limit','Threshold','Reaction','Reported status'));l.addWidget(self.limits)
+        reduce=QHBoxLayout();l.addLayout(reduce)
+        self.reduce_f=QDoubleSpinBox();self.reduce_f.setDecimals(2);self.reduce_f.setRange(0.05,299.99);self.reduce_f.setSuffix(' Hz')
+        self.reduce_w=QSpinBox();self.reduce_w.setRange(10,800000);self.reduce_w.setSuffix(' µs')
+        self.load_profile=QPushButton('Use current profile');self.load_profile.clicked.connect(self.load_current_profile)
+        self.reduce_button=QPushButton('Apply reduction');self.reduce_button.clicked.connect(self.reduce_profile)
+        self.profile_loaded=False
+        for w in (self.load_profile,QLabel('Frequency'),self.reduce_f,QLabel('Width'),self.reduce_w,self.reduce_button):reduce.addWidget(w)
+        self.reduce_note=QLabel();self.reduce_note.setWordWrap(True);l.addWidget(self.reduce_note)
         self.limit_note=QLabel();self.limit_note.setWordWrap(True);l.addWidget(self.limit_note)
         l.addWidget(QLabel('VCOL OFF is a measured quantity, not a fourth configurable protection threshold.'))
         page,l=self.page('Raw capture')
@@ -92,6 +105,7 @@ class MainWindow(QMainWindow):
             self.log.close();self.log=None
         self.log_button.setText('Start JSONL log')
     def disconnect(self):
+        self.control.disconnected(time.monotonic())
         self.stop_log()
         if self.serial:self.serial.close();self.serial=None
         self.connect_button.setText('Connect')
@@ -99,7 +113,7 @@ class MainWindow(QMainWindow):
         self.disconnect();self.model=Model();self.report=None;self.history.clear();self.edges=[]
         self.generations={};self.reference_cal=None;self.last_plot_cal=None;self.cal_button.setEnabled(False)
         self.edge_select.blockSignals(True);self.edge_select.clear();self.edge_select.blockSignals(False);self.follow_latest.setChecked(True);self.draw_edge();self.origin=time.monotonic();self.last_message=None;self.session_changes=0
-        self.last_log=0;self.history_at=-1
+        self.last_log=0;self.history_at=-1;self.profile_loaded=False
     def connect(self):
         if self.serial:
             self.reset();self.render();return
@@ -173,6 +187,21 @@ class MainWindow(QMainWindow):
         self.settings.setValue('logging/lastDirectory',str(Path(path).absolute().parent))
         self.settings.sync()
         self.last_log=time.monotonic();self.log_button.setText('Stop JSONL log')
+    def load_current_profile(self):
+        if not self.serial or reduction_blocker(self.model,time.monotonic()):return
+        t=self.model.data['tele'];self.reduce_f.setValue(t['freq']/100);self.reduce_w.setValue(t['width'])
+        self.profile_loaded=True;self.render()
+    def reduce_profile(self):
+        if not self.serial or not self.profile_loaded:return
+        target=(round(self.reduce_f.value()*100),self.reduce_w.value())
+        try:self.control.start(self.model,self.serial,time.monotonic(),target)
+        except ValueError as exc:self.control.record(time.monotonic(),'Not sent: '+str(exc))
+        self.render()
+    def disable_output(self):
+        if not self.serial:return
+        try:self.control.start(self.model,self.serial,time.monotonic())
+        except ValueError as exc:self.control.record(time.monotonic(),'Not sent: '+str(exc))
+        self.render()
     def tick(self):
         now=time.monotonic()
         if self.serial:
@@ -182,6 +211,7 @@ class MainWindow(QMainWindow):
                     if data is None:break
                     if not data:raise OSError('USB disconnected')
                     self.model.feed(data,now)
+                self.control.update(self.model,now)
                 if now>=self.next_start and not self.model.fresh('status',now):
                     self.serial.start();self.next_start=now+2
             except (OSError,ValueError) as exc:
@@ -189,7 +219,7 @@ class MainWindow(QMainWindow):
         if not self.serial or now<self.next_render:return
         self.next_render=now+.5
         if self.session_changes!=self.model.session_changes:
-            self.history.clear();self.history_at=-1;self.session_changes=self.model.session_changes
+            self.history.clear();self.history_at=-1;self.session_changes=self.model.session_changes;self.profile_loaded=False
         if self.model.new_capture:
             self.edges=complete_edges(self.model.chunks) if self.model.compatible(now) else [];self.generations=edge_generations(self.model.chunks);self.refresh_edges();self.model.new_capture=False
         if self.model.compatible(now):
@@ -199,6 +229,7 @@ class MainWindow(QMainWindow):
         if self.log and now-self.last_log>=1:
             try:
                 row=dict(host_s=now-self.origin,telemetry=self.model.snapshot(now),
+                    commands=[dict(e,host_s=e['host_s']-self.origin) for e in self.control.events if e['host_s']>self.last_log],
                     measurements=[dict(e,host_s=e['host_s']-self.origin) for e in self.model.events if e['host_s']>self.last_log],
                     capture_chunks=[dict(c,host_s=c['host_s']-self.origin) for c in self.model.chunks if c['host_s']>self.last_log],
                     transitions=[dict(t,host_s=t['host_s']-self.origin) for t in self.model.transitions if t['host_s']>self.last_log])
@@ -284,6 +315,17 @@ class MainWindow(QMainWindow):
         self.ax.set_ylabel(name);self.ax.set_xlabel('Host time (s)');self.canvas.draw_idle()
     def render(self):
         now=time.monotonic();m=self.model
+        pending=self.control.pending
+        connected=bool(self.serial and not self.report)
+        self.disable_button.setEnabled(connected and exact_pair(m) and not (pending and pending['op']==2))
+        block=reduction_blocker(m,now) if connected else 'Connect to a live E43 pair'
+        self.load_profile.setEnabled(not block and not pending)
+        self.reduce_button.setEnabled(not block and not pending and self.profile_loaded)
+        self.reduce_f.setEnabled(self.profile_loaded and not block and not pending)
+        self.reduce_w.setEnabled(self.profile_loaded and not block and not pending)
+        self.reduce_note.setText(block or ('Command pending' if pending else 'Load current profile, then decrease frequency and/or width.'))
+        self.control_status.setText(self.control.message if connected else 'Historical: '+self.control.message if self.control.events else 'Connect to E43 for control')
+        if connected and not exact_pair(m):self.control_status.setText('Control unavailable: exact E43 pair required • '+self.control.message)
         if self.report:
             d=self.report['final'];ws={int(k):(0,int(k),r['peer'],r['id'],*r['words']) for k,r in d.get('measurements',{}).items()}
             self.state.setText('OFFLINE REPORT — '+('complete' if self.report.get('complete') else 'incomplete')+'; historical status only')
@@ -309,7 +351,7 @@ class MainWindow(QMainWindow):
             f'Actual measured width: {fmt(tele.get("measured_width"),"µs")}  •  Measured frequency: {fmt(tele["measured_freq"]/100,"Hz") if tele.get("measured_freq") is not None else NA}  •  Calibration mask: {nv.get("mask",NA)}  •  Generation: {nv.get("generation",NA)}')
         fill(self.limits,limit_rows(lim))
         self.limit_note.setText(f'Collector blanking: {lim["blank_us"]} µs • storage status: {lim["storage"]} • Main trip mask: 0x{lim["trip"]:X}' if lim else 'Limit telemetry unavailable / stale.')
-        if self.tabs.currentIndex()==3:self.diag.setPlainText(json.dumps(dict(d, **({'gui_decode_errors':m.errors,'gui_stream_gaps':m.gaps} if self.serial else {})),indent=2))
+        if self.tabs.currentIndex()==3:self.diag.setPlainText(json.dumps(dict(d, **({'gui_decode_errors':m.errors,'gui_stream_gaps':m.gaps,'gui_commands':list(self.control.events)} if self.serial else {'gui_commands':self.report.get('commands',[])} if self.report else {})),indent=2))
         if self.tabs.currentIndex()==0:self.draw_history()
         if self.tabs.currentIndex()==2 and self.raw_mode.currentIndex()==0:self.update_raw_note()
     def closeEvent(self,event):

@@ -1,4 +1,4 @@
-"""E42 read-only binary CDC and report model. No output-control commands."""
+"""E42/E43 binary CDC, report model and explicit reduction/DISARM transport."""
 import binascii
 import json
 import os
@@ -236,7 +236,11 @@ class Model:
                 if op==16 and peer!=self.peer:
                     self.clear_data();self.peer=peer
                 if peer!=self.peer:return
-            elif op not in (39,40,42,43) or peer!=self.peer:return
+            elif op not in (39,40,42,43,45) or peer!=self.peer:return
+            if boot==USB and op==45:
+                self.data['ack']=dict(peer=peer,tag=w[4],op=w[5],result=w[6],f=w[7],w=w[8])
+                self.at['ack']=now
+                return
             if boot==MAIN and op in (22,23):
                 self.calibration.feed(w);self.update_calibration(now);return
             if op in OP_FIELDS and ((boot==USB)==(op in (39,40,42,43))):
@@ -291,6 +295,10 @@ class Port:
     def start(self):
         command=b'!\nSTREAM START\n'
         if os.write(self.fd,command)!=len(command):raise OSError('short stream start')
+    def control(self,tag,target=None):
+        from .e44_control import command_bytes
+        command=b'!\n'+command_bytes(tag,target)
+        if os.write(self.fd,command)!=len(command):raise OSError('short command write')
     def poll(self):
         try:return os.read(self.fd,65536)
         except BlockingIOError:return None
@@ -302,7 +310,7 @@ class Port:
 
 def read_report(path):
     if str(path).lower().endswith('.jsonl'):
-        r=dict(complete=False,measurements=[],capture_chunks=[],snapshots=[],transitions=[],calibration_records=[])
+        r=dict(complete=False,measurements=[],capture_chunks=[],snapshots=[],transitions=[],commands=[],calibration_records=[])
         records={};conflicts=set()
         with open(path) as f:
             for line in f:
@@ -319,6 +327,7 @@ def read_report(path):
                 r['measurements'].extend(d.get('measurements',[]))
                 r['capture_chunks'].extend(d.get('capture_chunks',[]))
                 r['transitions'].extend(d.get('transitions',[]))
+                r['commands'].extend(d.get('commands',[]))
         r['calibration_records']=[item for key,item in records.items() if key not in conflicts]
         r['note']='GUI log; not an E42 automated acceptance report'
     else:

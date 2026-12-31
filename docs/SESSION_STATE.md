@@ -1,3 +1,7 @@
+## 2026-12-31 — E44 GUI control candidate and next script control decision
+
+GUI-only branch e44 based on E43. E43 Main 2.0.22/HMI 2.1.28 remain unchanged. The GUI exposes existing explicitly clicked R42 monotonic frequency/width reduction and D42 DISARM, not automatic operation. E42 remains monitoring only. Tagged ACK distinguished from Main confirmation, session/freshness checked; DISARM can supersede a pending reduction and is available even with fault/stale telemetry after E43 identity is established. No automatic retry/ARM/increase, command outcomes recorded in diagnostics and active JSONL sessions. Disconnect does not guarantee inhibition. Existing hardware cutoff limitation unchanged. 26/26 local tests passed; Qt smoke (mocked serial, no physical output) and full CI pending. Hardware GUI verification pending, HV isolated. Owner now explicitly permits future scripts to enable output and increase parameters; this extends previous authorization. Next firmware/host increment should implement explicit run/profile commands using existing Main arm handshake and protection path, no automatic rearm after faults, tagged acceptance and actual-state confirmation, unambiguous refusal reasons, bounded explicit run profiles, logic-only qualification before energized acceptance. Production USB commands for that broader control not implemented by E44 GUI.
+
 # Session state — 2026-12-13
 
 ## 2026-12-30 — Remember JSONL log directory

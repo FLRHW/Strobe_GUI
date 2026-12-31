@@ -37,6 +37,30 @@ jobs:
           window.show()
           app.processEvents()
           assert window.tabs.count()==4
+          # E44 operator controls: mocked serial, no physical output.
+          import sys,time
+          sys.path.insert(0,'tests')
+          from test_e44_control import model,FakePort,ack
+          controlled=MainWindow('/dev/nonexistent')
+          assert not controlled.disable_button.isEnabled()
+          now=time.monotonic()
+          controlled.serial=FakePort()
+          controlled.model=model(now)
+          controlled.render()
+          assert controlled.disable_button.isEnabled()
+          assert not controlled.reduce_button.isEnabled()
+          controlled.load_profile.click()
+          assert controlled.reduce_button.isEnabled()
+          controlled.reduce_f.setValue(0.5)
+          controlled.reduce_w.setValue(10)
+          controlled.reduce_button.click()
+          assert controlled.serial.sent[0].startswith(b'R42 ')
+          assert not controlled.reduce_button.isEnabled()
+          controlled.disable_button.click()
+          assert controlled.serial.sent[1].startswith(b'D42 ')
+          assert not controlled.disable_button.isEnabled()
+          controlled.serial=None
+          controlled.close()
           window.tabs.setCurrentIndex(2)
           samples=[[0,0,0]]*128
           window.edges=[((7,1,1,True),samples)]
